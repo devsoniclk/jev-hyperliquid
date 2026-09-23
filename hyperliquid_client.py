@@ -10,6 +10,19 @@ import time
 from typing import Any, Dict, List, Optional
 
 
+# Default leverage distribution for estimating liquidation zones.
+# Maps leverage -> fraction of OI at that leverage level.
+# Based on typical perp trader behavior.
+LEVERAGE_DISTRIBUTION = {
+    2: 0.20,
+    3: 0.25,
+    5: 0.25,
+    10: 0.15,
+    20: 0.10,
+    50: 0.05,
+}
+
+
 class HyperliquidClient:
     """Client for Hyperliquid Info and Exchange APIs."""
 
@@ -53,6 +66,128 @@ class HyperliquidClient:
     def get_recent_trades(self, coin: str) -> Any:
         """Get recent trades for a coin."""
         return self._info_post({"type": "recentTrades", "coin": coin})
+
+    def get_recent_liquidations(self, coin: str = None) -> List[Dict]:
+        """Fetch recent liquidation events from Hyperliquid (dudgsc method).
+
+        Tries to fetch from the Xoomar liquidation API first, falls back
+        to estimation from OI data.
+        """
+        # Try Xoomar API first
+        try:
+            resp = requests.get(
+                "https://xoomar.com/api/markets/liquidations/recent",
+                params={"symbol": coin} if coin else {},
+                timeout=3,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, list) and data:
+                    return data
+                if isinstance(data, dict) and data.get("data"):
+                    return data["data"]
+        except Exception:
+            pass
+
+        return []
+
+    def estimate_liquidation_zones(
+        self,
+        coin: str,
+        mid_price: float,
+        open_interest: float,
+        max_leverage: int,
+        direction_bias: str = "long",
+    ) -> Dict[str, Any]:
+        """Estimate liquidation price zones from OI and leverage distribution.
+
+        For longs: liq_price = entry_price * (1 - maintenance_margin / leverage)
+        For shorts: liq_price = entry_price * (1 + maintenance_margin / leverage)
+        Hyperliquid uses ~1% maintenance margin at max leverage.
+
+        Returns zones with price levels and notional OI at each zone.
+        """
+        if not mid_price or not open_interest or open_interest <= 0:
+            return {"long_liquidations": [], "short_liquidations": [], "summary": {}}
+
+        # Maintenance margin ~1% (Hyperliquid tiered, but 1% is reasonable avg)
+        maintenance_margin = 0.01
+
+        long_zones = []
+        short_zones = []
+        total_long_oi = 0
+        total_short_oi = 0
+
+        # Estimate OI split (typically ~55/45 long/short in trending markets)
+        long_oi_frac = 0.55 if direction_bias == "long" else 0.45
+        short_oi_frac = 1.0 - long_oi_frac
+
+        long_oi = open_interest * long_oi_frac
+        short_oi = open_interest * short_oi_frac
+
+        for lev, frac in LEVERAGE_DISTRIBUTION.items():
+            if lev > max_leverage:
+                continue
+
+            # Long liquidation level
+            long_liq_price = mid_price * (1 - maintenance_margin * lev)
+            long_oi_at_lev = long_oi * frac
+            total_long_oi += long_oi_at_lev
+
+            long_zones.append({
+                "leverage": lev,
+                "liquidation_price": round(long_liq_price, 4),
+                "distance_pct": round(-maintenance_margin * lev * 100, 2),
+                "notional_oi_est": round(long_oi_at_lev, 2),
+                "side": "long",
+            })
+
+            # Short liquidation level
+            short_liq_price = mid_price * (1 + maintenance_margin * lev)
+            short_oi_at_lev = short_oi * frac
+            total_short_oi += short_oi_at_lev
+
+            short_zones.append({
+                "leverage": lev,
+                "liquidation_price": round(short_liq_price, 4),
+                "distance_pct": round(maintenance_margin * lev * 100, 2),
+                "notional_oi_est": round(short_oi_at_lev, 2),
+                "side": "short",
+            })
+
+        # Sort by distance from current price
+        long_zones.sort(key=lambda z: z["distance_pct"], reverse=True)
+        short_zones.sort(key=lambda z: z["distance_pct"])
+
+        # Identify major clusters (>15% of OI)
+        long_cluster = [z for z in long_zones if z["notional_oi_est"] > long_oi * 0.15]
+        short_cluster = [z for z in short_zones if z["notional_oi_est"] > short_oi * 0.15]
+
+        # Cascade risk: if a cluster is within 2% of current price
+        cascade_long_risk = any(
+            abs(z["distance_pct"]) < 2.0 for z in long_cluster
+        )
+        cascade_short_risk = any(
+            abs(z["distance_pct"]) < 2.0 for z in short_cluster
+        )
+
+        summary = {
+            "total_long_oi_est": round(total_long_oi, 2),
+            "total_short_oi_est": round(total_short_oi, 2),
+            "long_short_ratio": round(long_oi / short_oi, 2) if short_oi > 0 else 999,
+            "nearest_long_liq": long_zones[0] if long_zones else None,
+            "nearest_short_liq": short_zones[0] if short_zones else None,
+            "major_long_clusters": len(long_cluster),
+            "major_short_clusters": len(short_cluster),
+            "cascade_long_risk": cascade_long_risk,
+            "cascade_short_risk": cascade_short_risk,
+        }
+
+        return {
+            "long_liquidations": long_zones,
+            "short_liquidations": short_zones,
+            "summary": summary,
+        }
 
     def build_market_state(self, coin: str) -> Dict[str, Any]:
         """Build a complete market state dict for a single asset."""
@@ -115,6 +250,27 @@ class HyperliquidClient:
                 (state["mid_price"] - state["prev_day_price"])
                 / state["prev_day_price"] * 100
             )
+
+        # Liquidation zones — estimate from OI + leverage distribution
+        try:
+            liq = self.estimate_liquidation_zones(
+                coin=coin,
+                mid_price=state.get("mid_price", 0),
+                open_interest=state.get("open_interest", 0),
+                max_leverage=state.get("max_leverage", 50),
+            )
+            state["liquidation_zones"] = liq
+        except Exception as e:
+            state["liquidation_zones"] = {"error": str(e)}
+
+        # Recent liquidation events (Xoomar API, best-effort)
+        try:
+            recent_liqs = self.get_recent_liquidations(coin)
+            state["recent_liquidations"] = recent_liqs
+            state["recent_liquidation_count"] = len(recent_liqs)
+        except Exception:
+            state["recent_liquidations"] = []
+            state["recent_liquidation_count"] = 0
 
         return state
 

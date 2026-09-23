@@ -96,6 +96,43 @@ class HyperliquidStrategy:
             lines.append(f"Ask Depth (top 5): {market['ask_depth']:.2f}")
         if market.get("last_trade_price"):
             lines.append(f"Last Trade: ${market['last_trade_price']} ({market.get('last_trade_side', '?')})")
+
+        # Liquidation zone data
+        liq = market.get("liquidation_zones", {})
+        if isinstance(liq, dict) and liq.get("summary"):
+            s = liq["summary"]
+            lines.append(f"\n--- Estimated Liquidation Zones ---")
+            lines.append(f"Long/Short OI Ratio: {s.get('long_short_ratio', 'N/A')}")
+            if s.get("nearest_long_liq"):
+                nl = s["nearest_long_liq"]
+                lines.append(f"Nearest Long Liquidation: ${nl['liquidation_price']} ({nl['distance_pct']}% below, {nl['leverage']}x lev)")
+            if s.get("nearest_short_liq"):
+                ns = s["nearest_short_liq"]
+                lines.append(f"Nearest Short Liquidation: ${ns['liquidation_price']} ({ns['distance_pct']}% above, {ns['leverage']}x lev)")
+            lines.append(f"Major Long Clusters: {s.get('major_long_clusters', 0)} zones with >15% of long OI")
+            lines.append(f"Major Short Clusters: {s.get('major_short_clusters', 0)} zones with >15% of short OI")
+            lines.append(f"Cascade Risk (longs): {'YES - near current price' if s.get('cascade_long_risk') else 'Low'}")
+            lines.append(f"Cascade Risk (shorts): {'YES - near current price' if s.get('cascade_short_risk') else 'Low'}")
+
+            # Show top 3 long liquidation zones by OI concentration
+            long_liqs = liq.get("long_liquidations", [])
+            if long_liqs:
+                top_long = sorted(long_liqs, key=lambda z: z["notional_oi_est"], reverse=True)[:3]
+                lines.append(f"Top Long Liq Zones: " + ", ".join(
+                    f"${z['liquidation_price']} ({z['notional_oi_est']:.0f} OI @ {z['leverage']}x)" for z in top_long
+                ))
+            short_liqs = liq.get("short_liquidations", [])
+            if short_liqs:
+                top_short = sorted(short_liqs, key=lambda z: z["notional_oi_est"], reverse=True)[:3]
+                lines.append(f"Top Short Liq Zones: " + ", ".join(
+                    f"${z['liquidation_price']} ({z['notional_oi_est']:.0f} OI @ {z['leverage']}x)" for z in top_short
+                ))
+
+        # Recent liquidation events
+        recent_count = market.get("recent_liquidation_count", 0)
+        if recent_count > 0:
+            lines.append(f"Recent Liquidation Events: {recent_count}")
+
         return "\n".join(lines)
 
     def evaluate(self, market: Dict[str, Any]) -> Dict[str, Any]:
@@ -167,6 +204,21 @@ class HyperliquidStrategy:
                 "instructions": f"Is the orderbook depth and volume sufficient for a clean leveraged entry on {coin}?",
                 "criteria": ["extremely thin", "thin", "adequate", "deep", "very deep liquidity"],
             },
+            "liquidation_cluster": {
+                "type": "choice",
+                "instructions": f"Based on the estimated liquidation zones for {coin}, where are the largest liquidation clusters relative to the current price?",
+                "criteria": {
+                    "above_price": "Majority of liquidation clusters are above current price (short liquidations dominate — bullish magnet)",
+                    "below_price": "Majority of liquidation clusters are below current price (long liquidations dominate — bearish magnet)",
+                    "balanced": "Liquidation clusters are roughly balanced above and below",
+                    "no_cluster": "No significant liquidation clusters identified",
+                },
+            },
+            "cascade_risk": {
+                "type": "score",
+                "instructions": f"What is the liquidation cascade risk for {coin}? Consider proximity of large liquidation zones to current price and potential for forced selling/buying cascades.",
+                "criteria": ["no cascade risk", "low risk", "moderate risk", "high cascade risk", "extreme — chain reaction likely"],
+            },
         }
 
         try:
@@ -202,6 +254,8 @@ class HyperliquidStrategy:
             funding = str(_val("funding_bias", "neutral"))
             vol = str(_val("volatility_regime", "normal_vol"))
             liquidity = _prob("liquidity_score")
+            liq_cluster = str(_val("liquidation_cluster", "no_cluster"))
+            cascade = _prob("cascade_risk")
 
             # Parse leverage_safe (noul question) — probability from noul field
             lev_raw = raw.get("leverage_safe", {})
@@ -223,6 +277,8 @@ class HyperliquidStrategy:
                 "funding_bias": funding,
                 "volatility_regime": vol,
                 "liquidity_score": liquidity,
+                "liquidation_cluster": liq_cluster,
+                "cascade_risk_score": cascade,
                 "raw_decisions": raw,
             })
 
@@ -241,12 +297,16 @@ class HyperliquidStrategy:
             elif vol == "extreme_vol":
                 result["action"] = "hold"
                 result["reason"] = "Extreme volatility regime"
+            elif cascade > 0.8:
+                result["action"] = "hold"
+                result["reason"] = f"High cascade risk ({cascade:.2f}) — avoid leveraged entry"
             else:
                 result["action"] = "trade"
                 result["side"] = "buy" if direction == "long" else "sell"
                 result["reason"] = (
                     f"{direction.upper()} | conf={confidence:.2f} edge={edge:.2f} "
-                    f"funding={funding} vol={vol} liq={liquidity:.2f}"
+                    f"funding={funding} vol={vol} liq={liquidity:.2f} "
+                    f"liq_cluster={liq_cluster} cascade={cascade:.2f}"
                 )
 
                 # Compute concrete trade levels

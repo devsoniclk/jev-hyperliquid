@@ -97,7 +97,44 @@ def cmd_decide(args, config):
 
     print(f"Fetching market data for {args.coin}...")
     state = hl.build_market_state(args.coin)
-    print(json.dumps(state, indent=2))
+
+    # Show market state without full liquidation zone detail (shown in decision)
+    state_display = {k: v for k, v in state.items() if k not in ("liquidation_zones",)}
+    print(json.dumps(state_display, indent=2))
+
+    # Show liquidation zones summary
+    liq = state.get("liquidation_zones", {})
+    if isinstance(liq, dict) and liq.get("summary"):
+        s = liq["summary"]
+        print(f"\n{'='*60}")
+        print(f"  LIQUIDATION ZONES — {args.coin}")
+        print(f"{'='*60}")
+        print(f"  Long/Short OI Ratio: {s.get('long_short_ratio', 'N/A')}")
+        if s.get("nearest_long_liq"):
+            nl = s["nearest_long_liq"]
+            print(f"  Nearest Long Liq:  ${nl['liquidation_price']:>12,.4f}  ({nl['distance_pct']:>+.2f}%)  {nl['leverage']}x")
+        if s.get("nearest_short_liq"):
+            ns = s["nearest_short_liq"]
+            print(f"  Nearest Short Liq: ${ns['liquidation_price']:>12,.4f}  ({ns['distance_pct']:>+.2f}%)  {ns['leverage']}x")
+        print(f"  Major Long Clusters:  {s.get('major_long_clusters', 0)}")
+        print(f"  Major Short Clusters: {s.get('major_short_clusters', 0)}")
+        cascade_l = "⚠️  YES" if s.get("cascade_long_risk") else "✅ Low"
+        cascade_s = "⚠️  YES" if s.get("cascade_short_risk") else "✅ Low"
+        print(f"  Cascade Risk Longs:   {cascade_l}")
+        print(f"  Cascade Risk Shorts:  {cascade_s}")
+
+        # Detailed zones table
+        long_liqs = liq.get("long_liquidations", [])
+        short_liqs = liq.get("short_liquidations", [])
+        if long_liqs or short_liqs:
+            print(f"\n  {'Side':<6} {'Lev':>4} {'Liq Price':>14} {'Distance':>10} {'Est OI':>14}")
+            print(f"  {'-'*52}")
+            for z in sorted(long_liqs, key=lambda x: x["liquidation_price"], reverse=True):
+                print(f"  {'LONG':<6} {z['leverage']:>3}x ${z['liquidation_price']:>12,.4f} {z['distance_pct']:>+8.2f}% ${z['notional_oi_est']:>12,.0f}")
+            for z in sorted(short_liqs, key=lambda x: x["liquidation_price"]):
+                print(f"  {'SHORT':<6} {z['leverage']:>3}x ${z['liquidation_price']:>12,.4f} {z['distance_pct']:>+8.2f}% ${z['notional_oi_est']:>12,.0f}")
+        print(f"{'='*60}")
+
     print()
 
     print("Asking Jev...")
@@ -130,6 +167,8 @@ def cmd_decide(args, config):
         print(f"  Funding: {decision.get('funding_bias', '?')} | "
               f"Volatility: {decision.get('volatility_regime', '?')} | "
               f"Liquidity: {decision.get('liquidity_score', 0):.2f}")
+        print(f"  Liq Cluster: {decision.get('liquidation_cluster', '?')} | "
+              f"Cascade Risk: {decision.get('cascade_risk_score', 0):.2f}")
     else:
         print(f"\n  {coin}: HOLD — {decision.get('reason', 'no trade signal')}")
 
