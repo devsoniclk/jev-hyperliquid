@@ -102,6 +102,39 @@ def cmd_decide(args, config):
 
     print("Asking Jev...")
     decision = strategy.evaluate(state)
+
+    # Show formatted decision with trade levels
+    coin = decision.get("coin", args.coin)
+    action = decision.get("action", "hold")
+    direction = decision.get("direction", "flat")
+    mid_price = decision.get("mid_price", 0)
+
+    if action == "trade" and "entry_price" in decision:
+        entry = decision["entry_price"]
+        sl = decision["stop_loss_price"]
+        tp = decision["take_profit_price"]
+        lev = decision["leverage"]
+        rr = decision.get("risk_reward_ratio", "2:1")
+        size = decision["position_size_usd"]
+        sl_lvl = decision.get("stop_loss_level", "?")
+        lev_score = decision.get("leverage_safe_score", 0)
+
+        print()
+        print(f"{'COIN':<8} | {'DIR':<6} | {'ENTRY':>12} | {'SL':>12} | {'TP':>12} | {'LEV':>4} | {'R:R':>4} | {'SIZE':>10}")
+        print("-" * 80)
+        print(f"{coin:<8} | {direction.upper():<6} | ${entry:>10,.4f} | ${sl:>10,.4f} | ${tp:>10,.4f} | {lev:>3}x | {rr:>4} | ${size:>8,.2f}")
+        print()
+        print(f"  SL Level: {sl_lvl} ({decision.get('sl_pct', 0)*100:.1f}%) | "
+              f"Leverage Safe Score: {lev_score:.3f} | "
+              f"Confidence: {decision.get('confidence', 0):.2f} | Edge: {decision.get('edge', 0):.2f}")
+        print(f"  Funding: {decision.get('funding_bias', '?')} | "
+              f"Volatility: {decision.get('volatility_regime', '?')} | "
+              f"Liquidity: {decision.get('liquidity_score', 0):.2f}")
+    else:
+        print(f"\n  {coin}: HOLD — {decision.get('reason', 'no trade signal')}")
+
+    print()
+    print("Full decision JSON:")
     print(json.dumps(decision, indent=2))
     return decision
 
