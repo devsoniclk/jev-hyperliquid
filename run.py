@@ -1,0 +1,233 @@
+"""CLI entry point for Jev Hyperliquid trading bot."""
+
+import argparse
+import json
+import os
+import sys
+import time
+import yaml
+
+from hyperliquid_client import HyperliquidClient
+from jev_client import JevClient
+from strategy import HyperliquidStrategy
+from risk_manager import RiskManager
+from paper_trader import PaperTrader
+
+
+def load_config():
+    config_path = os.path.join(os.path.dirname(__file__), "config.yaml")
+    if os.path.exists(config_path):
+        with open(config_path) as f:
+            return yaml.safe_load(f)
+    return {}
+
+
+def cmd_scan(args, config):
+    """Scan Hyperliquid markets and get Jev decisions."""
+    hl = HyperliquidClient(config.get("base_url", "https://api.hyperliquid.xyz"))
+    strategy_cfg = config.get("strategy", {})
+
+    min_vol = strategy_cfg.get("universe_filter", {}).get("min_volume_24h", 1000000)
+
+    print("Fetching Hyperliquid market data...")
+    markets = hl.build_all_markets_state(filter_min_volume=min_vol)
+    print(f"Found {len(markets)} markets with 24h volume > ${min_vol:,.0f}")
+    print()
+
+    if args.json:
+        print(json.dumps(markets, indent=2))
+        return markets
+
+    # Display top markets
+    print(f"{'Coin':<10} {'Price':>12} {'24h Chg':>8} {'Volume':>14} {'OI':>14} {'Fund':>8}")
+    print("-" * 70)
+    for m in sorted(markets, key=lambda x: x.get("day_volume", 0), reverse=True)[:30]:
+        coin = m.get("coin", "?")
+        price = m.get("mid_price", 0)
+        chg = m.get("price_change_pct", 0)
+        vol = m.get("day_volume", 0)
+        oi = m.get("open_interest", 0)
+        fund = m.get("funding_rate", 0) * 100
+        print(f"{coin:<10} ${price:>10,.4f} {chg:>+7.2f}% ${vol:>12,.0f} ${oi:>12,.0f} {fund:>+7.4f}%")
+
+    if not args.markets_only:
+        print()
+        if not os.getenv("OPENROUTER_API_KEY"):
+            print("Set OPENROUTER_API_KEY to run Jev analysis.")
+            return markets
+
+        jev = JevClient()
+        strategy = HyperliquidStrategy(jev)
+
+        top = markets[:args.top]
+        print(f"Running Jev analysis on top {len(top)} markets...")
+        actionable, all_results = strategy.scan_markets(
+            top,
+            min_confidence=strategy_cfg.get("min_confidence", 0.55),
+            min_edge=strategy_cfg.get("min_edge", 0.1),
+        )
+
+        print(f"\n--- Jev Results ({len(all_results)} analyzed) ---")
+        for r in all_results:
+            icon = "🟢" if r.get("action") == "trade" else "⚪"
+            print(f"{icon} {r.get('coin', '?'):>8}: {r.get('action', 'hold'):>5} | "
+                  f"conf={r.get('confidence', 0):.2f} edge={r.get('edge', 0):.2f} | "
+                  f"{r.get('reason', '')}")
+
+        if actionable:
+            print(f"\n--- Top Signals ({len(actionable)} actionable) ---")
+            for r in actionable:
+                print(f"  {r.get('side', '?').upper():>5} {r['coin']} @ ${r.get('mid_price', 0):,.4f}")
+                print(f"        {r.get('reason', '')}")
+        else:
+            print("\nNo actionable signals found.")
+
+    return markets
+
+
+def cmd_decide(args, config):
+    """Get Jev decision for a specific coin."""
+    if not os.getenv("OPENROUTER_API_KEY"):
+        print("ERROR: Set OPENROUTER_API_KEY in .env")
+        sys.exit(1)
+
+    hl = HyperliquidClient(config.get("base_url", "https://api.hyperliquid.xyz"))
+    jev = JevClient()
+    strategy = HyperliquidStrategy(jev)
+
+    print(f"Fetching market data for {args.coin}...")
+    state = hl.build_market_state(args.coin)
+    print(json.dumps(state, indent=2))
+    print()
+
+    print("Asking Jev...")
+    decision = strategy.evaluate(state)
+    print(json.dumps(decision, indent=2))
+    return decision
+
+
+def cmd_trade(args, config):
+    """Execute paper trades based on Jev signals."""
+    if not os.getenv("OPENROUTER_API_KEY"):
+        print("ERROR: Set OPENROUTER_API_KEY in .env")
+        sys.exit(1)
+
+    hl = HyperliquidClient(config.get("base_url", "https://api.hyperliquid.xyz"))
+    jev = JevClient()
+    strategy = HyperliquidStrategy(jev)
+    risk = RiskManager(**config.get("risk", {}))
+    paper_cfg = config.get("paper_trading", {})
+    trader = PaperTrader(
+        initial_balance=paper_cfg.get("initial_balance", 10000.0),
+        log_file=paper_cfg.get("log_file", "paper_trades.json"),
+    )
+
+    # Check stops on open positions
+    print("Checking open positions...")
+    mids = hl.get_all_mids()
+    closed = trader.check_stops({k: float(v) for k, v in mids.items()})
+    for c in closed:
+        print(f"  CLOSED {c['coin']}: PnL ${c['pnl']:+.2f} ({c['reason']})")
+
+    # Scan for new trades
+    strategy_cfg = config.get("strategy", {})
+    min_vol = strategy_cfg.get("universe_filter", {}).get("min_volume_24h", 1000000)
+    markets = hl.build_all_markets_state(filter_min_volume=min_vol)
+    top = markets[:args.top]
+
+    print(f"\nScanning {len(top)} markets...")
+    actionable, _ = strategy.scan_markets(
+        top,
+        min_confidence=strategy_cfg.get("min_confidence", 0.55),
+        min_edge=strategy_cfg.get("min_edge", 0.1),
+    )
+
+    print(f"Found {len(actionable)} actionable signals")
+
+    for decision in actionable:
+        coin = decision["coin"]
+        # Check if already holding
+        already = any(p["coin"] == coin for p in trader.positions)
+        if already:
+            print(f"  SKIP {coin}: already in position")
+            continue
+
+        market = next((m for m in markets if m["coin"] == coin), decision)
+        sized = risk.size_for_trade(
+            decision, trader.balance, market, len(trader.positions)
+        )
+
+        if not sized.get("trade"):
+            print(f"  SKIP {coin}: {sized.get('reason', 'risk block')}")
+            continue
+
+        result = trader.open_position(sized)
+        if result["ok"]:
+            pos = result["position"]
+            print(f"  OPENED {pos['side'].upper()} {coin} @ ${pos['entry_price']:,.4f}")
+            print(f"    Size: {pos['size']:.4f} | Lev: {pos['leverage']}x | Margin: ${pos['margin']:.2f}")
+            print(f"    SL: ${pos['stop_loss']:,.4f} | TP: ${pos['take_profit']:,.4f}")
+        else:
+            print(f"  FAIL {coin}: {result['reason']}")
+
+    # Show stats
+    stats = trader.get_stats()
+    print(f"\n--- Paper Trading Stats ---")
+    print(f"Balance: ${stats['balance']:,.2f} ({stats['total_return_pct']:+.2f}%)")
+    print(f"Trades: {stats['total_trades']} | Win: {stats['wins']} | Loss: {stats['losses']} | WR: {stats['win_rate']:.1f}%")
+    print(f"Open: {stats['open_positions']} | Margin: ${stats['margin_in_use']:,.2f}")
+
+
+def cmd_stats(args, config):
+    """Show paper trading stats."""
+    paper_cfg = config.get("paper_trading", {})
+    trader = PaperTrader(
+        initial_balance=paper_cfg.get("initial_balance", 10000.0),
+        log_file=paper_cfg.get("log_file", "paper_trades.json"),
+    )
+    stats = trader.get_stats()
+
+    print("=== Paper Trading Stats ===")
+    for k, v in stats.items():
+        if isinstance(v, float):
+            print(f"  {k}: {v:,.2f}")
+        else:
+            print(f"  {k}: {v}")
+
+    if trader.positions:
+        print(f"\n=== Open Positions ({len(trader.positions)}) ===")
+        for p in trader.positions:
+            print(f"  {p['side'].upper()} {p['coin']} @ ${p['entry_price']:,.4f}")
+            print(f"    Size: {p['size']:.4f} | Lev: {p['leverage']}x | Margin: ${p['margin']:.2f}")
+            print(f"    SL: ${p['stop_loss']:,.4f} | TP: ${p['take_profit']:,.4f}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Jev Hyperliquid Trading Bot")
+    sub = parser.add_subparsers(dest="command")
+
+    p_scan = sub.add_parser("scan", help="Scan Hyperliquid markets")
+    p_scan.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_scan.add_argument("--markets-only", action="store_true", help="Skip Jev analysis")
+    p_scan.add_argument("--top", type=int, default=10, help="Top N markets to analyze")
+
+    p_decide = sub.add_parser("decide", help="Get Jev decision for a coin")
+    p_decide.add_argument("coin", help="Coin symbol (e.g. BTC, ETH)")
+
+    p_trade = sub.add_parser("trade", help="Run paper trading cycle")
+    p_trade.add_argument("--top", type=int, default=10, help="Top N markets to scan")
+
+    p_stats = sub.add_parser("stats", help="Show paper trading stats")
+
+    args = parser.parse_args()
+    if not args.command:
+        parser.print_help()
+        sys.exit(1)
+
+    config = load_config()
+
+    {"scan": cmd_scan, "decide": cmd_decide, "trade": cmd_trade, "stats": cmd_stats}[args.command](args, config)
+
+
+if __name__ == "__main__":
+    main()
