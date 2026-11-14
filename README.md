@@ -2,6 +2,31 @@
 
 A Jev-powered trading bot for [Hyperliquid](https://hyperliquid.xyz) perpetual futures exchange.
 
+
+## ⚡ Hyperliquid L1 Architecture
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant HL_L1 as Hyperliquid L1 WebSocket Feed
+    participant Bot as Jev Hyperliquid Bot
+    participant Risk as Margin & Liquidation Guard
+    participant OrderRouter as L1 Order Router (SDK / EIP-712 Signing)
+
+    HL_L1->>Bot: Stream Orderbook & User State
+    Bot->>Bot: Evaluate Strategy Signals & Funding Rates
+    Bot->>Risk: Check Margin Ratio & Liquidation Distance
+    alt Risk Approved
+        Risk->>OrderRouter: Generate Signed L1 Action
+        OrderRouter->>HL_L1: Submit EIP-712 Order (Sub-Second)
+        HL_L1-->>OrderRouter: Match / Fill Confirmation
+    else Rejected
+        Risk-->>Bot: Abort (Margin Below Threshold)
+    end
+```
+
+---
+
 ## What is this?
 
 - **Hyperliquid**: Decentralized perpetual futures exchange on its own L1. Supports 50x+ leverage on crypto perps.
