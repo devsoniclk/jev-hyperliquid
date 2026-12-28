@@ -150,12 +150,14 @@ class PaperTrader:
         total_pnl = sum(t.get("pnl", 0) for t in closed)
 
         total_margin = sum(p["margin"] for p in self.positions)
-        unrealized = 0  # Would need current prices
+        # Reserved margin remains part of paper equity; unrealized PnL is unknown.
+        equity_excluding_unrealized = self.balance + total_margin
 
         return {
             "balance": self.balance,
             "initial_balance": self.initial_balance,
-            "total_return_pct": ((self.balance - self.initial_balance) / self.initial_balance) * 100,
+            "total_return_pct": ((equity_excluding_unrealized - self.initial_balance) / self.initial_balance) * 100,
+            "equity_excluding_unrealized_pnl": equity_excluding_unrealized,
             "total_trades": len(closed),
             "wins": len(wins),
             "losses": len(losses),

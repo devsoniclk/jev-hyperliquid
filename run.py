@@ -245,7 +245,8 @@ def cmd_trade(args, config):
     # Show stats
     stats = trader.get_stats()
     print(f"\n--- Paper Trading Stats ---")
-    print(f"Balance: ${stats['balance']:,.2f} ({stats['total_return_pct']:+.2f}%)")
+    print(f"Available balance: ${stats['balance']:,.2f}")
+    print(f"Paper equity excluding unrealized PnL: ${stats['equity_excluding_unrealized_pnl']:,.2f} ({stats['total_return_pct']:+.2f}%)")
     print(f"Trades: {stats['total_trades']} | Win: {stats['wins']} | Loss: {stats['losses']} | WR: {stats['win_rate']:.1f}%")
     print(f"Open: {stats['open_positions']} | Margin: ${stats['margin_in_use']:,.2f}")
 
