@@ -1,9 +1,15 @@
 """Paper trading engine for Hyperliquid strategies."""
 
 import json
+import math
 import os
 import time
 from typing import Any, Dict, List
+
+
+def _valid_price(price: Any) -> bool:
+    return (isinstance(price, (int, float)) and not isinstance(price, bool)
+            and math.isfinite(price) and price > 0)
 
 
 class PaperTrader:
@@ -72,7 +78,7 @@ class PaperTrader:
         for pos in self.positions:
             coin = pos["coin"]
             price = current_prices.get(coin)
-            if price is None:
+            if not _valid_price(price):
                 remaining.append(pos)
                 continue
 
@@ -126,6 +132,9 @@ class PaperTrader:
                 break
         if not pos:
             return {"ok": False, "reason": f"No position for {coin}"}
+
+        if not _valid_price(current_price):
+            return {"ok": False, "reason": "Invalid paper exit price"}
 
         pnl = self._calc_pnl(pos, current_price)
         self.balance += pos["margin"] + pnl
