@@ -1,0 +1,30 @@
+import unittest
+from unittest.mock import patch
+
+from paper_trader import PaperTrader
+
+
+class PaperMarginTests(unittest.TestCase):
+    def test_invalid_margin_does_not_change_paper_ledger(self):
+        trade = {
+            "trade": True, "coin": "TEST", "side": "buy", "price": 10,
+            "size": 5, "leverage": 1, "stop_loss": 9, "take_profit": 11,
+            "notional": 50,
+        }
+        with patch.object(PaperTrader, "_load"), patch.object(PaperTrader, "_save") as save:
+            trader = PaperTrader(initial_balance=1000)
+            before = trader.get_stats()
+            for margin in (None, 0, -50, float("nan"), float("inf"), float("-inf"), True, "50"):
+                with self.subTest(margin=margin):
+                    self.assertFalse(trader.open_position({**trade, "margin_required": margin})["ok"])
+                    self.assertEqual(trader.get_stats(), before)
+            self.assertFalse(trader.open_position(trade)["ok"])
+            self.assertEqual(trader.trades, [])
+            save.assert_not_called()
+            self.assertTrue(trader.open_position({**trade, "margin_required": 50})["ok"])
+            self.assertEqual(trader.balance, 950)
+            save.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

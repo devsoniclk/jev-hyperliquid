@@ -46,7 +46,9 @@ class PaperTrader:
         if not trade.get("trade"):
             return {"ok": False, "reason": trade.get("reason", "no trade")}
 
-        margin = trade.get("margin_required", 0)
+        margin = trade.get("margin_required")
+        if not _valid_price(margin):
+            return {"ok": False, "reason": "Invalid paper margin"}
         if margin > self.balance:
             return {"ok": False, "reason": f"Insufficient balance: need ${margin:.2f}, have ${self.balance:.2f}"}
 
