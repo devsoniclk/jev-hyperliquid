@@ -8,8 +8,13 @@ from typing import Any, Dict, List
 
 
 def _valid_price(price: Any) -> bool:
-    return (isinstance(price, (int, float)) and not isinstance(price, bool)
-            and math.isfinite(price) and price > 0)
+    if not isinstance(price, (int, float)) or isinstance(price, bool):
+        return False
+    try:
+        return math.isfinite(price) and price > 0
+    except OverflowError:
+        # An arbitrary-size integer may not fit in a float.
+        return False
 
 
 class PaperTrader:
