@@ -46,6 +46,10 @@ class PaperTrader:
         if not trade.get("trade"):
             return {"ok": False, "reason": trade.get("reason", "no trade")}
 
+        entry_price = trade.get("price")
+        if not _valid_price(entry_price):
+            return {"ok": False, "reason": "Invalid paper entry price"}
+
         margin = trade.get("margin_required")
         if not _valid_price(margin):
             return {"ok": False, "reason": "Invalid paper margin"}
@@ -55,7 +59,7 @@ class PaperTrader:
         pos = {
             "coin": trade["coin"],
             "side": trade["side"],
-            "entry_price": trade["price"],
+            "entry_price": entry_price,
             "size": trade["size"],
             "leverage": trade["leverage"],
             "margin": margin,
