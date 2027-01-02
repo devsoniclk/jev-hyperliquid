@@ -55,6 +55,10 @@ class PaperTrader:
         if not _valid_price(entry_price):
             return {"ok": False, "reason": "Invalid paper entry price"}
 
+        size = trade.get("size")
+        if not _valid_price(size):
+            return {"ok": False, "reason": "Invalid paper position size"}
+
         margin = trade.get("margin_required")
         if not _valid_price(margin):
             return {"ok": False, "reason": "Invalid paper margin"}
@@ -65,7 +69,7 @@ class PaperTrader:
             "coin": trade["coin"],
             "side": trade["side"],
             "entry_price": entry_price,
-            "size": trade["size"],
+            "size": size,
             "leverage": trade["leverage"],
             "margin": margin,
             "stop_loss": trade["stop_loss"],
